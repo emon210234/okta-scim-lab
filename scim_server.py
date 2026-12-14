@@ -9,6 +9,7 @@ Token: set SCIM_TOKEN env var (default below). Okta sends it as
        "Authorization: Bearer <token>".
 Every request and response is logged to scim.log so you can debug from logs.
 """
+import hmac
 import json
 import os
 import uuid
@@ -24,6 +25,8 @@ USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+# Only these can be set by PUT/PATCH; "id" and "meta" belong to the server.
+MUTABLE = ("userName", "name", "emails", "displayName", "active")
 
 
 # ---------- storage ----------
@@ -53,6 +56,17 @@ def to_scim(user):
     return out
 
 
+def redact(obj):
+    """Copy of a request body with every password replaced, safe to print and log."""
+    if isinstance(obj, list):
+        return [redact(v) for v in obj]
+    if not isinstance(obj, dict):
+        return obj
+    if str(obj.get("path", "")).lower() == "password":   # PATCH {"path": "password", "value": "..."}
+        obj = {**obj, "value": "[redacted]"}
+    return {k: "[redacted]" if k.lower() == "password" else redact(v) for k, v in obj.items()}
+
+
 def log(entry):
     entry["time"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with open(LOG_FILE, "a", encoding="utf-8") as f:
@@ -62,12 +76,13 @@ def log(entry):
 # ---------- auth + logging around every request ----------
 @app.before_request
 def check_token():
-    body = request.get_json(silent=True)
+    body = redact(request.get_json(silent=True))
     print(f"\n>>> {request.method} {request.full_path}")
     if body:
         print(json.dumps(body, indent=2))
     log({"dir": "in", "method": request.method, "path": request.full_path, "body": body})
-    if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+    sent = request.headers.get("Authorization", "").encode()
+    if not hmac.compare_digest(sent, f"Bearer {TOKEN}".encode()):   # constant time: no timing leak
         return scim_error(401, "Invalid or missing bearer token")
 
 
@@ -87,8 +102,13 @@ def list_users():
     if flt.startswith("userName eq "):
         wanted = flt.split(" eq ", 1)[1].strip('"').lower()
         users = [u for u in users if u["userName"].lower() == wanted]
-    start = int(request.args.get("startIndex", 1))
-    count = int(request.args.get("count", 100))
+    try:
+        start = int(request.args.get("startIndex", 1))
+        count = int(request.args.get("count", 100))
+    except ValueError:
+        return scim_error(400, "startIndex and count must be integers")
+    if start < 1 or count < 0:
+        return scim_error(400, "startIndex must be 1 or more and count 0 or more")
     page = users[start - 1:start - 1 + count]
     return jsonify({
         "schemas": [LIST_SCHEMA],
@@ -101,7 +121,9 @@ def list_users():
 
 @app.post("/scim/v2/Users")
 def create_user():
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get("userName"):
+        return scim_error(400, "userName is required")
     users = load_users()
     if any(u["userName"].lower() == data["userName"].lower() for u in users.values()):
         return scim_error(409, "User already exists")  # 409 = conflict
@@ -131,7 +153,7 @@ def replace_user(uid):
     if uid not in users:
         return scim_error(404, "User not found")
     data = request.get_json()
-    for key in ("userName", "name", "emails", "displayName", "active"):
+    for key in MUTABLE:
         if key in data:
             users[uid][key] = data[key]
     save_users(users)
@@ -148,9 +170,11 @@ def patch_user(uid):
         if op.get("op", "").lower() != "replace":
             continue
         if "path" in op:                       # form 1: {"path": "active", "value": false}
-            users[uid][op["path"]] = op["value"]
+            changes = {op["path"]: op.get("value")}
         else:                                  # form 2: {"value": {"active": false}}
-            users[uid].update(op.get("value", {}))
+            changes = op.get("value") or {}
+        # Read-only fields (id, meta) and unknown keys are ignored, like PUT does.
+        users[uid].update({k: v for k, v in changes.items() if k in MUTABLE})
     save_users(users)
     return jsonify(to_scim(users[uid]))
 
