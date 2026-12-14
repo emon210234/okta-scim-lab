@@ -4,3 +4,4 @@ scim.log
 __pycache__/
 notes.md
 okta_sign_in.png
+.pytest_cache/
